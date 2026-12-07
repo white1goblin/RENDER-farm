@@ -1,0 +1,123 @@
+name: persian-tts-fenrir
+on:
+  workflow_dispatch:
+    inputs:
+      text:
+        description: Persian text, paragraphs separated by |
+        required: true
+      exag:
+        description: exaggeration
+        default: "0.50"
+permissions:
+  contents: write
+jobs:
+  ref:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: kokoro fenrir reference
+        run: |
+          sudo apt-get install -y -q espeak-ng ffmpeg >/dev/null
+          pip install -q torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "kokoro>=0.9.4" soundfile
+          python - <<'PY2'
+          from kokoro import KPipeline
+          import soundfile as sf, numpy as np
+          p=KPipeline(lang_code='a')
+          t=("The night was quiet, and the old house seemed to breathe around me. "
+             "I walked slowly down the hallway, listening to every creak of the floor. "
+             "Something was waiting in the dark, and I knew it was watching me.")
+          a=np.concatenate([au for _,_,au in p(t, voice='am_fenrir', speed=0.95)])
+          sf.write('ref_raw.wav', a, 24000)
+          PY2
+          ffmpeg -y -loglevel error -i ref_raw.wav -t 11 -ac 1 -ar 24000 -af loudnorm=I=-18 fenrir_ref.wav
+          ffprobe -v error -show_entries format=duration -of csv=p=0 fenrir_ref.wav
+      - uses: actions/upload-artifact@v4
+        with: { name: ref, path: fenrir_ref.wav }
+  tts:
+    needs: ref
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [0, 1, 2, 3, 4, 5]
+        seed: [7, 21]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with: { name: ref }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: install
+        run: |
+          pip install -q torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q chatterbox-tts safetensors soundfile num2fawords huggingface_hub "setuptools<81"
+      - name: synth
+        env:
+          TEXT: ${{ github.event.inputs.text }}
+          EXAG: ${{ github.event.inputs.exag }}
+          PART: ${{ matrix.part }}
+          SEED: ${{ matrix.seed }}
+        run: |
+          mkdir -p out
+          python - <<'PY'
+          import os, sys, soundfile as sf
+          parts=[p.strip() for p in os.environ["TEXT"].split("|") if p.strip()]
+          i=int(os.environ["PART"])
+          if i>=len(parts): sys.exit(0)
+          from huggingface_hub import hf_hub_download as d
+          R="ramin-mahmoodi/Chatterbox-Persian-Expressive"
+          eng=d(R,"persian_tts_engine.py"); sys.path.insert(0, os.path.dirname(eng))
+          from persian_tts_engine import PersianCommercialTTS
+          tts=PersianCommercialTTS(d(R,"t3_fa_expressive.safetensors"), device="cpu")
+          w=tts.synthesize(parts[i], audio_prompt_path="fenrir_ref.wav", exaggeration=float(os.environ["EXAG"]),
+                           cfg_weight=0.5, temperature=0.6, repetition_penalty=1.6, seed=int(os.environ["SEED"]))
+          sf.write(f"out/p{i}_s{os.environ['SEED']}.wav", w, 24000)
+          open(f"out/p{i}.txt","w").write(parts[i])
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}-${{ matrix.seed }}
+          path: out/
+          if-no-files-found: ignore
+  collect:
+    needs: tts
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all, merge-multiple: true, pattern: "part-*" }
+      - name: pick takes and master
+        run: |
+          sudo apt-get install -y -q ffmpeg >/dev/null
+          cd all
+          python3 - <<'PY'
+          import glob, subprocess, re
+          def dur(f): return float(subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0",f]))
+          parts=sorted({int(re.search(r"p(\d+)_",f).group(1)) for f in glob.glob("p*_s*.wav")})
+          chosen=[]
+          for i in parts:
+              n=len(open(f"p{i}.txt").read())
+              exp=n/9.0
+              takes=glob.glob(f"p{i}_s*.wav")
+              best=min(takes,key=lambda f:abs(dur(f)-exp))
+              print(i,n,round(exp,1),[(t,round(dur(t),1)) for t in takes],"->",best)
+              chosen.append(best)
+          subprocess.run(["ffmpeg","-y","-loglevel","error","-f","lavfi","-i","anullsrc=r=24000:cl=mono","-t","0.7","gap.wav"],check=True)
+          with open("list.txt","w") as f:
+              for k,c in enumerate(chosen):
+                  f.write(f"file '{c}'\n")
+                  if k<len(chosen)-1: f.write("file 'gap.wav'\n")
+          subprocess.run(["ffmpeg","-y","-loglevel","error","-f","concat","-safe","0","-i","list.txt",
+             "-af","highpass=f=80,acompressor=threshold=-20dB:ratio=3:attack=5:release=80,aecho=0.8:0.5:45:0.12,loudnorm=I=-16:TP=-1.5",
+             "-ar","48000","final.wav"],check=True)
+          subprocess.run(["ffmpeg","-y","-loglevel","error","-i","final.wav","-b:a","192k","final.mp3"],check=True)
+          print("final",dur("final.wav"))
+          PY
+          for f in p*_s*.wav; do ffmpeg -y -loglevel error -i $f -b:a 160k ${f%.wav}.mp3; done
+          rm -f p*_s*.wav gap.wav list.txt
+          git init -q && git checkout -q -b tts-out-fenrir
+          git config user.name tts-bot && git config user.email tts-bot@users.noreply.github.com
+          git add . && git commit -qm "fenrir tts" 
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" tts-out-fenrir
