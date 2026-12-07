@@ -1,0 +1,103 @@
+name: persian-tts-ab
+on:
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        model: [amirzandi, ramin]
+        part: [0,1,2]
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: horror_ref2.wav, sparse-checkout-cone-mode: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: install
+        run: |
+          pip install -q torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q chatterbox-tts safetensors soundfile huggingface_hub faster-whisper "setuptools<81"
+      - name: synth
+        env: { MODEL: "${{ matrix.model }}", PART: "${{ matrix.part }}" }
+        run: |
+          mkdir -p out
+          python - <<'PY'
+          import os, sys, re, json, unicodedata, torch, soundfile as sf
+          from huggingface_hub import hf_hub_download as d
+          texts=[(0.62,"ساعت، سه و چهارده دقیقه است. درست همان لحظه‌ای که دیشب، از خواب پَریدم."),
+                 (0.68,"بعد، آرام دهانش را باز می‌کند، و با صدای خودِ من می‌گوید: حالا، نوبتِ من است!"),
+                 (0.70,"با تمامِ وجود فریاد می‌زنم! اما هیچ صدایی، از گلویم بیرون نمی‌آید.")]
+          i=int(os.environ["PART"]); ex,txt=texts[i]; M=os.environ["MODEL"]
+          if M=="amirzandi":
+              from chatterbox.mtl_tts import ChatterboxMultilingualTTS, punc_norm
+              from safetensors.torch import load_file
+              model=ChatterboxMultilingualTTS.from_pretrained(device="cpu")
+              sd=load_file(d("amirzandi/Chatterbox-Persian-TTS","t3_persian_v1.safetensors"))
+              print(model.t3.load_state_dict({k[3:] if k.startswith("t3.") else k:v for k,v in sd.items()},strict=False))
+              model.t3.eval(); SR=model.sr
+              def gen(seed):
+                  torch.manual_seed(seed)
+                  w=model.generate(punc_norm(txt),language_id=None,audio_prompt_path="horror_ref2.wav",
+                      exaggeration=ex,cfg_weight=0.5,temperature=0.6,repetition_penalty=1.5)
+                  return w.squeeze(0).cpu().numpy()
+          else:
+              R="ramin-mahmoodi/Chatterbox-Persian-Expressive"
+              eng=d(R,"persian_tts_engine.py"); sys.path.insert(0,os.path.dirname(eng))
+              from persian_tts_engine import PersianCommercialTTS
+              tts=PersianCommercialTTS(d(R,"t3_fa_expressive.safetensors"),device="cpu"); SR=24000
+              def gen(seed):
+                  return tts.synthesize(txt,audio_prompt_path="horror_ref2.wav",exaggeration=ex,
+                      cfg_weight=0.5,temperature=0.62,repetition_penalty=1.6,seed=seed)
+          from faster_whisper import WhisperModel
+          wm=WhisperModel("medium",device="cpu",compute_type="int8")
+          def norm(s):
+              s=s.replace("\u200c","").replace("ي","ی").replace("ك","ک")
+              s="".join(c for c in unicodedata.normalize("NFKD",s) if not unicodedata.combining(c))
+              return re.sub(r"[^\u0621-\u06CC]","",s)
+          def cer(a,b):
+              a,b=norm(a),norm(b); dp=list(range(len(b)+1))
+              for x in a:
+                  prev,dp[0]=dp[0],dp[0]+1
+                  for j,y in enumerate(b,1):
+                      prev,dp[j]=dp[j],min(dp[j]+1,dp[j-1]+1,prev+(x!=y))
+              return dp[-1]/max(1,len(a))
+          best=None
+          for seed in [7,21,42,99]:
+              w=gen(seed); sf.write("tmp.wav",w,SR)
+              hyp="".join(s.text for s in wm.transcribe("tmp.wav",language="fa",beam_size=3)[0])
+              c=cer(txt,hyp); print(M,i,"seed",seed,"CER",round(c,3),"DUR",round(len(w)/SR,2),"HYP",hyp)
+              if best is None or c<best["cer"]:
+                  best={"cer":round(c,3),"seed":seed,"hyp":hyp,"sr":SR}; sf.write(f"out/{M}_p{i}.wav",w,SR)
+          best.update({"model":M,"part":i}); json.dump(best,open(f"out/{M}_p{i}.json","w"),ensure_ascii=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with: { name: "ab-${{ matrix.model }}-${{ matrix.part }}", path: out/ }
+  collect:
+    needs: tts
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all, merge-multiple: true, pattern: "ab-*" }
+      - name: compare
+        run: |
+          sudo apt-get install -y -q ffmpeg >/dev/null
+          cd all
+          for f in *.json; do cat $f; echo; done
+          for m in amirzandi ramin; do
+            : > l_$m.txt
+            for i in 0 1 2; do
+              ffmpeg -y -loglevel error -i ${m}_p$i.wav -ar 24000 -ac 1 r_${m}_$i.wav
+              ffmpeg -y -loglevel error -f lavfi -i anullsrc=r=24000:cl=mono -t 0.9 g.wav
+              echo "file 'r_${m}_$i.wav'" >> l_$m.txt; echo "file 'g.wav'" >> l_$m.txt
+            done
+            ffmpeg -y -loglevel error -f concat -safe 0 -i l_$m.txt -af "highpass=f=70,aecho=0.8:0.6:60|110:0.18|0.10,loudnorm=I=-16:TP=-1.5" -ar 48000 -b:a 192k ab_$m.mp3
+          done
+          rm -f *.wav l_*.txt; ls
+          git init -q && git checkout -q -b tts-out-ab
+          git config user.name tts-bot && git config user.email tts-bot@users.noreply.github.com
+          git add . && git commit -qm "ab test"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" tts-out-ab
