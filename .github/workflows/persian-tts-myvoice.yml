@@ -1,0 +1,59 @@
+name: persian-tts-myvoice
+on:
+  workflow_dispatch:
+    inputs:
+      text:
+        description: Persian text
+        required: true
+permissions:
+  contents: write
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        exag: ["0.40", "0.55", "0.70"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: install
+        run: |
+          pip install -q torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q chatterbox-tts safetensors soundfile num2fawords huggingface_hub "setuptools<81"
+          sudo apt-get install -y -q ffmpeg
+      - name: synth
+        env:
+          TEXT: ${{ github.event.inputs.text }}
+          VOICE: myvoice
+          EXAG: ${{ matrix.exag }}
+        run: |
+          python - <<'PY'
+          import os, sys, soundfile as sf, torch
+          from huggingface_hub import hf_hub_download as d
+          R="ramin-mahmoodi/Chatterbox-Persian-Expressive"
+          eng=d(R,"persian_tts_engine.py"); sys.path.insert(0, os.path.dirname(eng))
+          from persian_tts_engine import PersianCommercialTTS
+          ck=d(R,"t3_fa_expressive.safetensors"); ref="my_voice_ref.wav"
+          tts=PersianCommercialTTS(ck, device="cpu")
+          w=tts.synthesize(os.environ["TEXT"], audio_prompt_path=ref, exaggeration=float(os.environ["EXAG"]), seed=7)
+          sf.write("out.wav", w, 24000)
+          PY
+          mkdir -p out && ffmpeg -y -loglevel error -i out.wav -b:a 160k "out/${VOICE}_e${EXAG}.mp3"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: tts-myvoice-${{ matrix.exag }}
+          path: out/
+  collect:
+    needs: tts
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all, merge-multiple: true }
+      - name: push to tts-out branch
+        run: |
+          cd all && git init -q && git checkout -q -b tts-out-myvoice
+          git config user.name tts-bot && git config user.email tts-bot@users.noreply.github.com
+          git add . && git commit -qm "tts outputs"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" tts-out-myvoice
