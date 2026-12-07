@@ -1,0 +1,120 @@
+name: persian-tts-dub4
+on:
+  workflow_dispatch:
+    inputs:
+      text:
+        description: "parts separated by |, each part optionally prefixed with exaggeration like 0.62~text"
+        required: true
+      cfg:
+        description: cfg_weight
+        default: "0.50"
+      temp:
+        description: temperature
+        default: "0.62"
+permissions:
+  contents: write
+jobs:
+  tts:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        part: [0,1,2,3,4,5,6,7,8,9,10,11,12,13,14]
+    steps:
+      - uses: actions/checkout@v4
+        with: { sparse-checkout: horror_ref2.wav, sparse-checkout-cone-mode: false }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: install
+        run: |
+          pip install -q torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q chatterbox-tts safetensors soundfile num2fawords huggingface_hub faster-whisper "setuptools<81"
+      - name: synth with retries
+        env:
+          TEXT: ${{ github.event.inputs.text }}
+          CFG: ${{ github.event.inputs.cfg }}
+          TEMP: ${{ github.event.inputs.temp }}
+          PART: ${{ matrix.part }}
+        run: |
+          mkdir -p out
+          python - <<'PY'
+          import os, sys, re, json, soundfile as sf, unicodedata
+          parts=[p.strip() for p in os.environ["TEXT"].split("|") if p.strip()]
+          i=int(os.environ["PART"])
+          if i>=len(parts): sys.exit(0)
+          ex,gap,txt=parts[i].split("~",2); ex=float(ex); gap=float(gap); txt=txt.strip()
+          from huggingface_hub import hf_hub_download as d
+          R="ramin-mahmoodi/Chatterbox-Persian-Expressive"
+          eng=d(R,"persian_tts_engine.py"); sys.path.insert(0, os.path.dirname(eng))
+          from persian_tts_engine import PersianCommercialTTS
+          tts=PersianCommercialTTS(d(R,"t3_fa_expressive.safetensors"), device="cpu")
+          from faster_whisper import WhisperModel
+          wm=WhisperModel("medium", device="cpu", compute_type="int8")
+          def norm(s):
+              s=s.replace("\u200c","").replace("ي","ی").replace("ك","ک")
+              s="".join(c for c in unicodedata.normalize("NFKD",s) if not unicodedata.combining(c))
+              return re.sub(r"[^\u0621-\u06CC]","",s)
+          def cer(a,b):
+              a,b=norm(a),norm(b); dp=list(range(len(b)+1))
+              for x in a:
+                  prev,dp[0]=dp[0],dp[0]+1
+                  for j,y in enumerate(b,1):
+                      prev,dp[j]=dp[j],min(dp[j]+1,dp[j-1]+1,prev+(x!=y))
+              return dp[-1]/max(1,len(a))
+          exp=len(norm(txt))/11.0
+          best=None
+          for seed in [7,21,42,99,123]:
+              w=tts.synthesize(txt, audio_prompt_path="horror_ref2.wav", exaggeration=ex,
+                               cfg_weight=float(os.environ["CFG"]), temperature=float(os.environ["TEMP"]),
+                               repetition_penalty=1.6, seed=seed)
+              dur=len(w)/24000; sf.write("tmp.wav", w, 24000)
+              hyp="".join(s.text for s in wm.transcribe("tmp.wav", language="fa", beam_size=3)[0])
+              c=cer(txt,hyp); score=c+(0.5 if dur<0.55*exp else 0)
+              print("seed",seed,"CER",round(c,3),"DUR",round(dur,2),"HYP",hyp)
+              if best is None or score<best["score"]:
+                  best={"score":score,"cer":round(c,3),"dur":round(dur,2),"seed":seed,"hyp":hyp}; sf.write(f"out/p{i}.wav", w, 24000)
+              if score<=0.10: break
+          best.update({"part":i,"exag":ex,"gap":gap,"text":txt})
+          json.dump(best, open(f"out/p{i}.json","w"), ensure_ascii=False)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}
+          path: out/
+          if-no-files-found: ignore
+  collect:
+    needs: tts
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all, merge-multiple: true, pattern: "part-*" }
+      - name: pick best takes and master
+        run: |
+          sudo apt-get install -y -q ffmpeg >/dev/null
+          cd all
+          python3 - <<'PY'
+          import glob, json, subprocess
+          rows=sorted([json.load(open(f)) for f in glob.glob("p*.json")],key=lambda r:r["part"])
+          with open("list.txt","w") as f:
+              for k,r in enumerate(rows):
+                  print(r["part"],"seed",r["seed"],"cer",r["cer"],"dur",r["dur"],"| HYP:",r["hyp"])
+                  f.write(f"file 'p{r['part']}.wav'\n")
+                  if k<len(rows)-1 and r["gap"]>0:
+                      g=f"g{k}.wav"
+                      subprocess.run(["ffmpeg","-y","-loglevel","error","-f","lavfi","-i","anullsrc=r=24000:cl=mono","-t",str(r["gap"]),g],check=True)
+                      f.write(f"file '{g}'\n")
+          af="atempo=0.94,highpass=f=70,equalizer=f=180:t=q:w=1:g=2,equalizer=f=3500:t=q:w=1.5:g=1.5,acompressor=threshold=-22dB:ratio=3:attack=5:release=90,aecho=0.8:0.6:60|110:0.18|0.10,loudnorm=I=-16:TP=-1.5:LRA=9"
+          subprocess.run(["ffmpeg","-y","-loglevel","error","-f","concat","-safe","0","-i","list.txt","-af",af,"-ar","48000","final.wav"],check=True)
+          subprocess.run(["ffmpeg","-y","-loglevel","error","-i","final.wav","-b:a","192k","final.mp3"],check=True)
+          bad=[r["part"] for r in rows if r["cer"]>0.25]
+          print("weak parts",bad)
+          print("final",subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0","final.wav"]).decode().strip())
+          PY
+          for f in p*.wav; do ffmpeg -y -loglevel error -i $f -b:a 160k ${f%.wav}.mp3; done
+          rm -f *.wav list.txt; ls
+          git init -q && git checkout -q -b tts-out-dub4
+          git config user.name tts-bot && git config user.email tts-bot@users.noreply.github.com
+          git add . && git commit -qm "dub4 tts"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" tts-out-dub4
