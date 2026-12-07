@@ -1,0 +1,150 @@
+name: persian-tts-dub
+on:
+  workflow_dispatch:
+    inputs:
+      text:
+        description: "parts separated by |, each part optionally prefixed with exaggeration like 0.62~text"
+        required: true
+      cfg:
+        description: cfg_weight
+        default: "0.35"
+      temp:
+        description: temperature
+        default: "0.60"
+permissions:
+  contents: write
+jobs:
+  ref:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: kokoro fenrir reference (slow, tense delivery)
+        run: |
+          sudo apt-get install -y -q espeak-ng ffmpeg >/dev/null
+          pip install -q torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q "kokoro>=0.9.4" soundfile
+          python - <<'PY2'
+          from kokoro import KPipeline
+          import soundfile as sf, numpy as np
+          p=KPipeline(lang_code='a')
+          lines=["Did you hear that?",
+                 "Something is moving in the hallway... slowly.",
+                 "I hold my breath, and I wait.",
+                 "Then, behind the door, a voice whispers my name."]
+          sil=np.zeros(int(0.45*24000),dtype=np.float32); out=[]
+          for t in lines:
+              a=np.concatenate([au.numpy() if hasattr(au,'numpy') else au for _,_,au in p(t, voice='am_fenrir', speed=0.85)])
+              out+= [a, sil]
+          sf.write('ref_raw.wav', np.concatenate(out), 24000)
+          PY2
+          ffmpeg -y -loglevel error -i ref_raw.wav -t 14 -ac 1 -ar 24000 -af "loudnorm=I=-18,apad=pad_dur=0.8" -t 14.5 fenrir_ref.wav
+          ffprobe -v error -show_entries format=duration -of csv=p=0 fenrir_ref.wav
+      - uses: actions/upload-artifact@v4
+        with: { name: ref, path: fenrir_ref.wav }
+  tts:
+    needs: ref
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix:
+        part: [0,1,2,3,4,5,6,7,8,9,10,11]
+        seed: [7, 21]
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { name: ref }
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.11" }
+      - name: install
+        run: |
+          pip install -q torch==2.6.0 torchaudio==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+          pip install -q chatterbox-tts safetensors soundfile num2fawords huggingface_hub faster-whisper "setuptools<81"
+      - name: synth + transcribe check
+        env:
+          TEXT: ${{ github.event.inputs.text }}
+          CFG: ${{ github.event.inputs.cfg }}
+          TEMP: ${{ github.event.inputs.temp }}
+          PART: ${{ matrix.part }}
+          SEED: ${{ matrix.seed }}
+        run: |
+          mkdir -p out
+          python - <<'PY'
+          import os, sys, re, json, soundfile as sf, unicodedata
+          parts=[p.strip() for p in os.environ["TEXT"].split("|") if p.strip()]
+          i=int(os.environ["PART"]); seed=os.environ["SEED"]
+          if i>=len(parts): sys.exit(0)
+          m=re.match(r"^([0-9.]+)~(.*)$", parts[i], re.S)
+          ex,txt=(float(m.group(1)),m.group(2).strip()) if m else (0.6,parts[i])
+          from huggingface_hub import hf_hub_download as d
+          R="ramin-mahmoodi/Chatterbox-Persian-Expressive"
+          eng=d(R,"persian_tts_engine.py"); sys.path.insert(0, os.path.dirname(eng))
+          from persian_tts_engine import PersianCommercialTTS
+          tts=PersianCommercialTTS(d(R,"t3_fa_expressive.safetensors"), device="cpu")
+          w=tts.synthesize(txt, audio_prompt_path="fenrir_ref.wav", exaggeration=ex,
+                           cfg_weight=float(os.environ["CFG"]), temperature=float(os.environ["TEMP"]),
+                           repetition_penalty=1.6, seed=int(seed))
+          fn=f"out/p{i}_s{seed}.wav"; sf.write(fn, w, 24000)
+          from faster_whisper import WhisperModel
+          wm=WhisperModel("medium", device="cpu", compute_type="int8")
+          segs,_=wm.transcribe(fn, language="fa", beam_size=3)
+          hyp="".join(s.text for s in segs)
+          def norm(s):
+              s=s.replace("\u200c","").replace("ي","ی").replace("ك","ک")
+              s="".join(c for c in unicodedata.normalize("NFKD",s) if not unicodedata.combining(c))
+              return re.sub(r"[^\u0621-\u06CC]","",s)
+          a,b=norm(txt),norm(hyp)
+          dp=list(range(len(b)+1))
+          for x in a:
+              prev,dp[0]=dp[0],dp[0]+1
+              for j,y in enumerate(b,1):
+                  prev,dp[j]=dp[j],min(dp[j]+1,dp[j-1]+1,prev+(x!=y))
+          cer=dp[-1]/max(1,len(a))
+          json.dump({"part":i,"seed":seed,"exag":ex,"text":txt,"hyp":hyp,"cer":round(cer,3),"dur":round(len(w)/24000,2)},
+                    open(f"out/p{i}_s{seed}.json","w"),ensure_ascii=False)
+          print("CER",round(cer,3),"DUR",round(len(w)/24000,2),"HYP",hyp)
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: part-${{ matrix.part }}-${{ matrix.seed }}
+          path: out/
+          if-no-files-found: ignore
+  collect:
+    needs: tts
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with: { path: all, merge-multiple: true, pattern: "part-*" }
+      - name: pick best takes and master
+        run: |
+          sudo apt-get install -y -q ffmpeg >/dev/null
+          cd all
+          python3 - <<'PY'
+          import glob, json, subprocess
+          rows=[json.load(open(f)) for f in glob.glob("p*_s*.json")]
+          parts=sorted({r["part"] for r in rows}); chosen=[]
+          for p in parts:
+              takes=[r for r in rows if r["part"]==p]
+              exp=len(takes[0]["text"])/11.0
+              for r in takes: r["score"]=r["cer"]+(0.5 if r["dur"]<0.55*exp else 0)
+              best=min(takes,key=lambda r:r["score"])
+              print(p,[(r["seed"],r["cer"],r["dur"]) for r in takes],"-> seed",best["seed"],"| HYP:",best["hyp"])
+              chosen.append(f"p{p}_s{best['seed']}.wav")
+          for name,t in [("gap.wav",0.55),("gapL.wav",1.1)]:
+              subprocess.run(["ffmpeg","-y","-loglevel","error","-f","lavfi","-i","anullsrc=r=24000:cl=mono","-t",str(t),name],check=True)
+          with open("list.txt","w") as f:
+              for k,c in enumerate(chosen):
+                  f.write(f"file '{c}'\n")
+                  if k<len(chosen)-1: f.write("file 'gapL.wav'\n" if k==len(chosen)-2 else "file 'gap.wav'\n")
+          af="highpass=f=70,equalizer=f=180:t=q:w=1:g=2,equalizer=f=3500:t=q:w=1.5:g=1.5,acompressor=threshold=-22dB:ratio=3:attack=5:release=90,aecho=0.8:0.55:55|90:0.14|0.08,loudnorm=I=-16:TP=-1.5:LRA=9"
+          subprocess.run(["ffmpeg","-y","-loglevel","error","-f","concat","-safe","0","-i","list.txt","-af",af,"-ar","48000","final.wav"],check=True)
+          subprocess.run(["ffmpeg","-y","-loglevel","error","-i","final.wav","-b:a","192k","final.mp3"],check=True)
+          print("final",subprocess.check_output(["ffprobe","-v","error","-show_entries","format=duration","-of","csv=p=0","final.wav"]).decode().strip())
+          PY
+          for f in p*_s*.wav; do ffmpeg -y -loglevel error -i $f -b:a 160k ${f%.wav}.mp3; done
+          rm -f *.wav gap* list.txt; ls
+          git init -q && git checkout -q -b tts-out-dub
+          git config user.name tts-bot && git config user.email tts-bot@users.noreply.github.com
+          git add . && git commit -qm "dub tts"
+          git push -f "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}.git" tts-out-dub
